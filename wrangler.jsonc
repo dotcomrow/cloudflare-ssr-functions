@@ -1,0 +1,47 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "suncoast-ssr-functions",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-02-17",
+  "compatibility_flags": ["nodejs_compat"],
+  "workers_dev": false,
+  "observability": {
+    "enabled": true
+  },
+  "env": {
+    "preview": {
+      "name": "suncoast-ssr-functions-preview",
+      "workers_dev": false,
+      "vars": {
+        "ENVIRONMENT": "preview",
+        "AUTH_TOKEN_URL": "https://auth-origin.suncoast.systems/realms/external/protocol/openid-connect/token",
+        "AUTH_SCOPE": "",
+        "FUNCTION_TIMEOUT_MS": "5000",
+        "FUNCTION_MAX_RESPONSE_BYTES": "1048576"
+      },
+      "services": [
+        {
+          "binding": "GRAPHQL",
+          "service": "cf-suncoast-graphql-proxy-dev"
+        }
+      ]
+    },
+    "production": {
+      "name": "suncoast-ssr-functions",
+      "workers_dev": false,
+      "vars": {
+        "ENVIRONMENT": "production",
+        "AUTH_TOKEN_URL": "https://auth-origin.suncoast.systems/realms/external/protocol/openid-connect/token",
+        "AUTH_SCOPE": "",
+        "FUNCTION_TIMEOUT_MS": "5000",
+        "FUNCTION_MAX_RESPONSE_BYTES": "1048576"
+      },
+      "services": [
+        {
+          "binding": "GRAPHQL",
+          "service": "cf-suncoast-graphql-proxy-prod"
+        }
+      ]
+    }
+  }
+}

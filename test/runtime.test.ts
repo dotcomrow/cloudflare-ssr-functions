@@ -1,0 +1,227 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { createRuntimeWorker } from "../src/index";
+import { changelogConstants } from "../src/changelog";
+import { resetGraphQLTokenCacheForTests } from "../src/graphql";
+import type { RuntimeEnv } from "../src/contracts";
+
+function requestBody(overrides: Record<string, unknown> = {}) {
+  return {
+    version: 1,
+    tokenKey: "system.any_future_token",
+    functionKind: "builtin",
+    handlerKey: "current_year",
+    functionConfig: {},
+    outputType: "text",
+    context: {
+      siteKey: "external",
+      releaseChannel: "preview",
+      now: "2026-12-02T12:00:00.000Z",
+      page: { query: {}, params: {} },
+    },
+    ...overrides,
+  };
+}
+
+async function invoke(
+  body: unknown,
+  env: RuntimeEnv = {},
+  fetcher?: typeof fetch,
+) {
+  const worker = createRuntimeWorker(fetcher ? { fetch: fetcher } : {});
+  const response = await worker.fetch(new Request("https://ssr.internal/v1/resolve", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(body),
+  }), env);
+  return { response, payload: await response.json() as Record<string, unknown> };
+}
+
+test("arbitrary Directus token names can use a GitHub-registered handler", async () => {
+  const { response, payload } = await invoke(requestBody());
+  assert.equal(response.status, 200);
+  assert.deepEqual(payload, { ok: true, value: 2026 });
+
+  const site = await invoke(requestBody({ handlerKey: "site_key" }));
+  assert.equal(site.payload.value, "external");
+});
+
+test("rejects unregistered handlers and malformed tokens", async () => {
+  const missing = await invoke(requestBody({
+    functionKind: "runtime",
+    handlerKey: "custom.not_deployed",
+  }));
+  assert.equal(missing.response.status, 422);
+  assert.equal(missing.payload.error, "function_resolution_failed");
+
+  const malformed = await invoke(requestBody({ tokenKey: "not-system" }));
+  assert.equal(malformed.response.status, 400);
+  assert.equal(malformed.payload.error, "invalid_request");
+});
+
+test("migrated product catalog resolves through the GraphQL binding", async () => {
+  resetGraphQLTokenCacheForTests();
+  let graphQlBody: Record<string, unknown> | undefined;
+  let graphQlAuthorization = "";
+  const env: RuntimeEnv = {
+    AUTH_TOKEN_URL: "https://auth.example.test/token",
+    AUTH_AUDIENCE: "graphql-api",
+    AUTH_CLIENT_ID: "client",
+    AUTH_CLIENT_SECRET: "secret",
+    GRAPHQL: {
+      async fetch(_input, init) {
+        graphQlAuthorization = new Headers(init?.headers).get("authorization") ?? "";
+        graphQlBody = JSON.parse(String(init?.body)) as Record<string, unknown>;
+        return Response.json({ data: {
+          gravitee_cms_content_resolver_api_list_cms_products_products_get: {
+            ok: true,
+            items: [{ name: "SnapSpot" }],
+            featured: [{ name: "SnapSpot" }],
+            currently_building: { name: "Building" },
+          },
+        } });
+      },
+    },
+  };
+  const fetcher: typeof fetch = async (input) => {
+    assert.equal(String(input), "https://auth.example.test/token");
+    return Response.json({ access_token: "service-token", expires_in: 300 });
+  };
+  const body = requestBody({
+    tokenKey: "system.product_catalog",
+    functionKind: "outbound",
+    handlerKey: "cms_products",
+    functionConfig: { outbound: {
+      service: "cms_products",
+      authentication: "service",
+      query: {
+        app_key: "suncoast-systems",
+        site_key: "external",
+        release_channel: "preview",
+        limit: 12,
+      },
+    } },
+    outputType: "json",
+  });
+  const { response, payload } = await invoke(body, env, fetcher);
+  assert.equal(response.status, 200);
+  assert.equal(graphQlAuthorization, "Bearer service-token");
+  assert.match(String(graphQlBody?.query), /ListCmsProducts/);
+  assert.deepEqual(payload.value, {
+    ok: true,
+    items: [{ name: "SnapSpot" }],
+    featured: [{ name: "SnapSpot" }],
+    currently_building: { name: "Building" },
+  });
+});
+
+test("migrated updates functions interpolate request data and retain the five-item cap", async () => {
+  resetGraphQLTokenCacheForTests();
+  let queryInput: Record<string, unknown> | undefined;
+  const env: RuntimeEnv = {
+    AUTH_TOKEN_URL: "https://auth.example.test/token",
+    AUTH_AUDIENCE: "graphql-api",
+    AUTH_CLIENT_ID: "client",
+    AUTH_CLIENT_SECRET: "secret",
+    GRAPHQL: {
+      async fetch(_input, init) {
+        const request = JSON.parse(String(init?.body)) as { variables: { input: { query: Record<string, unknown> } } };
+        queryInput = request.variables.input.query;
+        return Response.json({ data: {
+          gravitee_cms_content_resolver_api_list_cms_updates_updates_get: {
+            items: Array.from({ length: 8 }, (_, index) => ({ id: index })),
+            pagination: { total: 8 },
+          },
+        } });
+      },
+    },
+  };
+  const fetcher: typeof fetch = async () => Response.json({ access_token: "service-token", expires_in: 300 });
+  const base = requestBody({
+    tokenKey: "system.cms_updates-call-21489c798cf8",
+    functionKind: "outbound",
+    functionConfig: { outbound: {
+      service: "cms_updates",
+      query: {
+        category: "{{@root.page.query.category}}",
+        q: "{{@root.page.query.q}}",
+        limit: 20,
+        offset: 0,
+      },
+    } },
+    context: {
+      siteKey: "external",
+      releaseChannel: "preview",
+      now: "2026-12-02T12:00:00.000Z",
+      page: { query: { category: "platform", q: "preferences" }, params: {} },
+    },
+  });
+  const { payload } = await invoke(base, env, fetcher);
+  assert.deepEqual(queryInput, { category: "platform", q: "preferences", limit: 5, offset: 0 });
+  const value = payload.value as { items: unknown[]; pagination: { count: number; total: number } };
+  assert.equal(value.items.length, 5);
+  assert.deepEqual(value.pagination, { total: 8, count: 5, limit: 5, offset: 0 });
+});
+
+test("migrated changelog executes without credentials and preserves filtering", async () => {
+  let calls = 0;
+  const feed = {
+    schema_version: 1,
+    entries: [
+      {
+        slug: "website-1-0-1-000000000001",
+        product_key: "website",
+        product_label: "Website",
+        version: "1.0.1",
+        title: "Preferences fix",
+        summary: "Improved preferences",
+        released_at: "2026-12-01T12:00:00Z",
+        changes: [{ type_key: "fix", title: "Preferences" }],
+      },
+      {
+        slug: "website-1-0-2-000000000002",
+        product_key: "website",
+        product_label: "Website",
+        version: "1.0.2",
+        title: "Feature",
+        summary: "Another change",
+        released_at: "2026-12-02T12:00:00Z",
+        changes: [{ type_key: "feature", title: "New page" }],
+      },
+    ],
+  };
+  const fetcher: typeof fetch = async (input, init) => {
+    calls += 1;
+    assert.equal(String(input), changelogConstants.feedUrl);
+    assert.equal(new Headers(init?.headers).has("authorization"), false);
+    return new Response(JSON.stringify(feed), { headers: { "content-type": "text/plain" } });
+  };
+  const body = requestBody({
+    tokenKey: "system.changelog_list",
+    functionKind: "outbound",
+    handlerKey: "cms_changelog",
+    functionConfig: { outbound: {
+      service: "cms_changelog",
+      authentication: "service",
+      query: {
+        type: "{{@root.page.query.type}}",
+        product: "{{@root.page.query.product}}",
+        q: "{{@root.page.query.q}}",
+        page: "{{@root.page.query.page}}",
+        limit: 10,
+      },
+    } },
+    context: {
+      siteKey: "external",
+      releaseChannel: "preview",
+      now: "2026-12-02T12:00:00.000Z",
+      page: { query: { type: "fix", q: "preferences" }, params: {} },
+    },
+  });
+  const { payload } = await invoke(body, {}, fetcher);
+  const value = payload.value as { ok: boolean; items: unknown[]; selected: Record<string, unknown> };
+  assert.equal(value.ok, true);
+  assert.equal(value.items.length, 1);
+  assert.deepEqual(value.selected, { type: "fix", product: "", q: "preferences" });
+  assert.equal(calls, 1);
+});
