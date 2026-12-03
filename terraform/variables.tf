@@ -122,7 +122,7 @@ variable "auth_audience_vault_mount" {
 variable "auth_audience_vault_name" {
   description = "Vault secret containing the GraphQL API client id."
   type        = string
-  default     = "graphql-api-client-id"
+  default     = "keycloak-client-id-graphql-api"
 }
 
 variable "auth_audience_vault_field" {
