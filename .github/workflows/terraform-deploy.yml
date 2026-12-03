@@ -26,6 +26,7 @@ jobs:
       TF_CLOUD_ORGANIZATION: ${{ github.repository_owner }}
       TF_API_TOKEN: ${{ secrets.TFE_TOKEN }}
       TFE_PROJECT: ${{ vars.TFE_PROJECT || 'Suncoast Systems Cloudflare Platform' }}
+      TFE_AGENT_POOL_ID: ${{ vars.TFE_AGENT_POOL_ID }}
       TFC_WORKSPACE_PRODUCTION: ${{ vars.TFC_WORKSPACE_PRODUCTION }}
       TFC_WORKSPACE_PREVIEW: ${{ vars.TFC_WORKSPACE_PREVIEW }}
       TF_REGISTRY_CLIENT_TIMEOUT: "120"
@@ -56,11 +57,51 @@ jobs:
             exit 1
           fi
 
+          agent_pool_id="${TFE_AGENT_POOL_ID:-}"
+          if [ -z "$agent_pool_id" ]; then
+            source_status="$(curl -sS -o /tmp/agent-source.json -w '%{http_code}' \
+              -H "Authorization: Bearer ${TF_API_TOKEN}" \
+              -H "Content-Type: application/vnd.api+json" \
+              "https://app.terraform.io/api/v2/organizations/${TF_CLOUD_ORGANIZATION}/workspaces/cloudflare-shell-template-app-preview")"
+            if [ "$source_status" != "200" ]; then
+              echo "Unable to resolve the existing private HCP agent pool." >&2
+              exit 1
+            fi
+            agent_pool_id="$(jq -r '.data.relationships["agent-pool"].data.id // empty' /tmp/agent-source.json)"
+          fi
+          if [[ "$agent_pool_id" != apool-* ]]; then
+            echo "The resolved HCP agent pool id is invalid." >&2
+            exit 1
+          fi
+
+          configure_agent_workspace() {
+            jq -n --arg agent_pool_id "$agent_pool_id" '{
+              data: {
+                type: "workspaces",
+                attributes: {
+                  "execution-mode": "agent",
+                  "agent-pool-id": $agent_pool_id,
+                  "setting-overwrites": {
+                    "execution-mode": true,
+                    "agent-pool": true
+                  }
+                }
+              }
+            }' >/tmp/configure-agent.json
+            curl -fsS -X PATCH \
+              -H "Authorization: Bearer ${TF_API_TOKEN}" \
+              -H "Content-Type: application/vnd.api+json" \
+              --data @/tmp/configure-agent.json \
+              "https://app.terraform.io/api/v2/organizations/${TF_CLOUD_ORGANIZATION}/workspaces/${WORKSPACE}" \
+              >/tmp/workspace-agent.json
+          }
+
           status="$(curl -sS -o /tmp/workspace.json -w '%{http_code}' \
             -H "Authorization: Bearer ${TF_API_TOKEN}" \
             -H "Content-Type: application/vnd.api+json" \
             "https://app.terraform.io/api/v2/organizations/${TF_CLOUD_ORGANIZATION}/workspaces/${WORKSPACE}")"
           if [ "$status" = "200" ]; then
+            configure_agent_workspace
             exit 0
           fi
           if [ "$status" != "404" ]; then
@@ -79,12 +120,17 @@ jobs:
             exit 1
           fi
 
-          jq -n --arg workspace "$WORKSPACE" --arg project_id "$project_id" '{
+          jq -n --arg workspace "$WORKSPACE" --arg project_id "$project_id" --arg agent_pool_id "$agent_pool_id" '{
             data: {
               type: "workspaces",
               attributes: {
                 name: $workspace,
-                "execution-mode": "remote",
+                "execution-mode": "agent",
+                "agent-pool-id": $agent_pool_id,
+                "setting-overwrites": {
+                  "execution-mode": true,
+                  "agent-pool": true
+                },
                 "auto-apply": true
               },
               relationships: {
