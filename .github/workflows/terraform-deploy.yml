@@ -1,0 +1,127 @@
+name: Deploy shared SSR runtime
+
+on:
+  workflow_dispatch:
+    inputs:
+      deployment_environment:
+        description: Deployment target
+        required: true
+        default: preview
+        type: choice
+        options:
+          - preview
+          - production
+
+permissions:
+  contents: read
+
+concurrency:
+  group: shared-ssr-runtime-${{ inputs.deployment_environment }}
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    env:
+      TF_CLOUD_ORGANIZATION: ${{ github.repository_owner }}
+      TF_API_TOKEN: ${{ secrets.TFE_TOKEN }}
+      TFE_PROJECT: ${{ vars.TFE_PROJECT }}
+      TFC_WORKSPACE_PRODUCTION: ${{ vars.TFC_WORKSPACE_PRODUCTION }}
+      TFC_WORKSPACE_PREVIEW: ${{ vars.TFC_WORKSPACE_PREVIEW }}
+      TF_REGISTRY_CLIENT_TIMEOUT: "120"
+      TF_REGISTRY_DISCOVERY_RETRY: "8"
+    steps:
+      - name: Resolve deployment target
+        id: target
+        shell: bash
+        run: |
+          set -euo pipefail
+          repo_name="${GITHUB_REPOSITORY#*/}"
+          if [ "${{ inputs.deployment_environment }}" = "preview" ]; then
+            echo "workspace=${TFC_WORKSPACE_PREVIEW:-${repo_name}-preview}" >> "$GITHUB_OUTPUT"
+            echo "wrangler_environment=preview" >> "$GITHUB_OUTPUT"
+          else
+            echo "workspace=${TFC_WORKSPACE_PRODUCTION:-${repo_name}}" >> "$GITHUB_OUTPUT"
+            echo "wrangler_environment=production" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Ensure HCP Terraform workspace exists
+        env:
+          WORKSPACE: ${{ steps.target.outputs.workspace }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -z "${TF_API_TOKEN:-}" ] || [ -z "${TFE_PROJECT:-}" ]; then
+            echo "TFE_TOKEN and TFE_PROJECT are required." >&2
+            exit 1
+          fi
+
+          status="$(curl -sS -o /tmp/workspace.json -w '%{http_code}' \
+            -H "Authorization: Bearer ${TF_API_TOKEN}" \
+            -H "Content-Type: application/vnd.api+json" \
+            "https://app.terraform.io/api/v2/organizations/${TF_CLOUD_ORGANIZATION}/workspaces/${WORKSPACE}")"
+          if [ "$status" = "200" ]; then
+            exit 0
+          fi
+          if [ "$status" != "404" ]; then
+            cat /tmp/workspace.json >&2
+            exit 1
+          fi
+
+          curl -sS \
+            -H "Authorization: Bearer ${TF_API_TOKEN}" \
+            -H "Content-Type: application/vnd.api+json" \
+            "https://app.terraform.io/api/v2/organizations/${TF_CLOUD_ORGANIZATION}/projects" \
+            -o /tmp/projects.json
+          project_id="$(jq -r --arg name "$TFE_PROJECT" '.data[] | select(.attributes.name == $name) | .id' /tmp/projects.json | head -n1)"
+          if [ -z "$project_id" ] || [ "$project_id" = "null" ]; then
+            echo "Unable to find HCP Terraform project '${TFE_PROJECT}'." >&2
+            exit 1
+          fi
+
+          jq -n --arg workspace "$WORKSPACE" --arg project_id "$project_id" '{
+            data: {
+              type: "workspaces",
+              attributes: {
+                name: $workspace,
+                "execution-mode": "remote",
+                "auto-apply": true
+              },
+              relationships: {
+                project: {data: {type: "projects", id: $project_id}}
+              }
+            }
+          }' >/tmp/create-workspace.json
+          curl -fsS -X POST \
+            -H "Authorization: Bearer ${TF_API_TOKEN}" \
+            -H "Content-Type: application/vnd.api+json" \
+            --data @/tmp/create-workspace.json \
+            "https://app.terraform.io/api/v2/organizations/${TF_CLOUD_ORGANIZATION}/workspaces" \
+            >/tmp/workspace-created.json
+
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8
+      - uses: actions/setup-node@6044e13b5dc448c55e2357c09f80417699197238
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm run check
+      - name: Bundle Worker for Terraform
+        run: |
+          rm -rf terraform/worker-build
+          mkdir -p terraform/worker-build
+          WRANGLER_LOG=error npx wrangler deploy --dry-run --env "${{ steps.target.outputs.wrangler_environment }}" --outdir terraform/worker-build
+      - name: Upload Terraform configuration
+        id: upload
+        uses: hashicorp/tfc-workflows-github/actions/upload-configuration@8e08d1ba957673f5fbf971a22b3219639dc45661
+        with:
+          workspace: ${{ steps.target.outputs.workspace }}
+          directory: terraform
+      - name: Apply Terraform configuration
+        uses: hashicorp/tfc-workflows-github/actions/create-run@8e08d1ba957673f5fbf971a22b3219639dc45661
+        env:
+          TF_VAR_deployment_environment: '"${{ inputs.deployment_environment }}"'
+        with:
+          workspace: ${{ steps.target.outputs.workspace }}
+          configuration_version: ${{ steps.upload.outputs.configuration_version_id }}
+          plan_only: false
