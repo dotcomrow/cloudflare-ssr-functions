@@ -1,0 +1,414 @@
+import { requestChangelog, unavailableChangelogResult } from "./changelog";
+import {
+  asBearerAuthorization,
+  asNonEmptyString,
+  isRecord,
+  type HandlerContext,
+  type JsonRecord,
+  type ResolveRequest,
+  type RuntimeHandler,
+} from "./contracts";
+import { executeGraphQL } from "./graphql";
+
+const CMS_UPDATES_ACTION = "gravitee_cms_content_resolver_api_list_cms_updates_updates_get";
+const CMS_PRODUCTS_ACTION = "gravitee_cms_content_resolver_api_list_cms_products_products_get";
+const CMS_UPDATES_PAGE_SIZE = 5;
+const CMS_UPDATES_DEFAULT_LIMIT = CMS_UPDATES_PAGE_SIZE;
+const CMS_UPDATES_MAX_CONFIGURED_LIMIT = 100;
+const CMS_UPDATES_MAX_OFFSET = 100_000;
+const CMS_PRODUCTS_DEFAULT_LIMIT = 12;
+const CMS_PRODUCTS_MAX_LIMIT = 50;
+
+const CMS_UPDATES_MUTATION = `
+  mutation SearchCmsUpdates($input: json) {
+    ${CMS_UPDATES_ACTION}(input: $input)
+  }
+`;
+
+const CMS_PRODUCTS_MUTATION = `
+  mutation ListCmsProducts($input: json) {
+    ${CMS_PRODUCTS_ACTION}(input: $input)
+  }
+`;
+
+type AuthenticationMode = "service" | "user-or-service";
+
+class HandlerInputError extends Error {
+  constructor(readonly code: string) {
+    super(code);
+    this.name = "HandlerInputError";
+  }
+}
+
+function readPath(value: unknown, path: string): unknown {
+  let current = value;
+  for (const segment of path.split(".").filter(Boolean)) {
+    if (!isRecord(current)) return undefined;
+    current = current[segment];
+  }
+  return current;
+}
+
+function buildRequestRoot(page: JsonRecord): JsonRecord {
+  return {
+    page,
+    request: {
+      path: page.path,
+      url: page.url,
+      query: isRecord(page.query) ? page.query : {},
+      params: isRecord(page.params) ? page.params : {},
+      languageCode: page.languageCode,
+    },
+  };
+}
+
+function stringifyInterpolatedValue(value: unknown): string {
+  if (value === null || value === undefined) return "";
+  if (["string", "number", "boolean"].includes(typeof value)) return String(value);
+  if (Array.isArray(value)) {
+    return value.filter((item) => typeof item === "string").join(",");
+  }
+  return "";
+}
+
+export function resolveRequestTemplateValue(value: unknown, page: JsonRecord): unknown {
+  if (typeof value !== "string") return value;
+  const root = buildRequestRoot(page);
+  const exact = value.match(/^\s*\{\{\s*@root\.(page|request)\.([A-Za-z_][A-Za-z0-9_.-]*)\s*\}\}\s*$/);
+  if (exact) {
+    return readPath(root, `${exact[1]}.${exact[2]}`);
+  }
+  return value.replace(
+    /\{\{\s*@root\.(page|request)\.([A-Za-z_][A-Za-z0-9_.-]*)\s*\}\}/g,
+    (_match, scope: string, path: string) => stringifyInterpolatedValue(
+      readPath(root, `${scope}.${path}`),
+    ),
+  );
+}
+
+function functionConfig(request: ResolveRequest): JsonRecord {
+  return isRecord(request.functionConfig) ? request.functionConfig : {};
+}
+
+function outboundConfig(request: ResolveRequest): JsonRecord {
+  const config = functionConfig(request);
+  if (!isRecord(config.outbound)) throw new HandlerInputError("missing_outbound_config");
+  const allowedKeys = new Set(["service", "authentication", "query"]);
+  if (Object.keys(config.outbound).some((key) => !allowedKeys.has(key))) {
+    throw new HandlerInputError("unsupported_outbound_field");
+  }
+  if (!isRecord(config.outbound.query)) throw new HandlerInputError("missing_outbound_query");
+  return config.outbound;
+}
+
+function authenticationMode(outbound: JsonRecord): AuthenticationMode {
+  const value = outbound.authentication;
+  if (value === undefined || value === null || value === "" || value === "service") {
+    return "service";
+  }
+  if (value === "user-or-service") return value;
+  throw new HandlerInputError("invalid_authentication_mode");
+}
+
+function normalizeTextFilter(
+  value: unknown,
+  field: "category" | "tag" | "q",
+): string | string[] | undefined {
+  if (value === undefined || value === null || value === "") return undefined;
+  const maximumLength = field === "q" ? 200 : 100;
+  if (typeof value === "string") {
+    const normalized = value.trim();
+    if (!normalized) return undefined;
+    if (normalized.length > maximumLength) throw new HandlerInputError(`invalid_${field}`);
+    return normalized;
+  }
+  if (
+    Array.isArray(value)
+    && value.length <= 20
+    && value.every((item) => (
+      typeof item === "string"
+      && item.trim().length > 0
+      && item.trim().length <= maximumLength
+    ))
+  ) {
+    return value.map((item) => (item as string).trim());
+  }
+  throw new HandlerInputError(`invalid_${field}`);
+}
+
+function normalizeSafeInteger(
+  value: unknown,
+  field: "limit" | "offset",
+  fallback: number,
+  minimum: number,
+  maximum: number,
+): number {
+  if (value === undefined || value === null || value === "") return fallback;
+  const parsed = typeof value === "number"
+    ? value
+    : typeof value === "string" && /^\d+$/.test(value.trim())
+      ? Number(value)
+      : Number.NaN;
+  if (!Number.isSafeInteger(parsed) || parsed < minimum || parsed > maximum) {
+    throw new HandlerInputError(`invalid_${field}`);
+  }
+  return parsed;
+}
+
+function normalizeScopeKey(value: unknown, field: "app_key" | "site_key"): string {
+  const normalized = asNonEmptyString(value);
+  const maximumLength = field === "app_key" ? 80 : 64;
+  if (
+    !normalized
+    || normalized.length > maximumLength
+    || !/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(normalized)
+  ) {
+    throw new HandlerInputError(`invalid_${field}`);
+  }
+  return normalized;
+}
+
+function buildCmsUpdatesQuery(configured: JsonRecord, page: JsonRecord): JsonRecord {
+  const allowedKeys = new Set(["category", "tag", "q", "limit", "offset"]);
+  if (Object.keys(configured).some((key) => !allowedKeys.has(key))) {
+    throw new HandlerInputError("unsupported_query_field");
+  }
+  const category = normalizeTextFilter(resolveRequestTemplateValue(configured.category, page), "category");
+  const tag = normalizeTextFilter(resolveRequestTemplateValue(configured.tag, page), "tag");
+  const q = normalizeTextFilter(resolveRequestTemplateValue(configured.q, page), "q");
+  const limit = normalizeSafeInteger(
+    resolveRequestTemplateValue(configured.limit, page),
+    "limit",
+    CMS_UPDATES_DEFAULT_LIMIT,
+    1,
+    CMS_UPDATES_MAX_CONFIGURED_LIMIT,
+  );
+  const offset = normalizeSafeInteger(
+    resolveRequestTemplateValue(configured.offset, page),
+    "offset",
+    0,
+    0,
+    CMS_UPDATES_MAX_OFFSET,
+  );
+  return {
+    ...(category !== undefined ? { category } : {}),
+    ...(tag !== undefined ? { tag } : {}),
+    ...(q !== undefined ? { q } : {}),
+    limit: Math.min(limit, CMS_UPDATES_PAGE_SIZE),
+    offset,
+  };
+}
+
+function buildCmsProductsQuery(configured: JsonRecord, page: JsonRecord): JsonRecord {
+  const allowedKeys = new Set(["app_key", "site_key", "release_channel", "limit"]);
+  if (Object.keys(configured).some((key) => !allowedKeys.has(key))) {
+    throw new HandlerInputError("unsupported_query_field");
+  }
+  const appKey = normalizeScopeKey(resolveRequestTemplateValue(configured.app_key, page), "app_key");
+  const siteKey = normalizeScopeKey(resolveRequestTemplateValue(configured.site_key, page), "site_key");
+  const releaseChannel = asNonEmptyString(resolveRequestTemplateValue(configured.release_channel, page));
+  if (releaseChannel !== "preview" && releaseChannel !== "prod") {
+    throw new HandlerInputError("invalid_release_channel");
+  }
+  const limit = normalizeSafeInteger(
+    resolveRequestTemplateValue(configured.limit, page),
+    "limit",
+    CMS_PRODUCTS_DEFAULT_LIMIT,
+    1,
+    CMS_PRODUCTS_MAX_LIMIT,
+  );
+  return { app_key: appKey, site_key: siteKey, release_channel: releaseChannel, limit };
+}
+
+function emptyCmsUpdatesResult(query: JsonRecord = {}): JsonRecord {
+  return {
+    items: [],
+    pagination: {
+      count: 0,
+      total: 0,
+      limit: typeof query.limit === "number" ? query.limit : CMS_UPDATES_DEFAULT_LIMIT,
+      offset: typeof query.offset === "number" ? query.offset : 0,
+    },
+  };
+}
+
+function emptyCmsProductsResult(): JsonRecord {
+  return { ok: false, items: [], featured: [], currently_building: null };
+}
+
+function extractActionResult(data: JsonRecord, action: string): unknown {
+  let result = data[action];
+  if (typeof result === "string") {
+    try {
+      result = JSON.parse(result) as unknown;
+    } catch {
+      throw new HandlerInputError("invalid_action_json");
+    }
+  }
+  return result;
+}
+
+const builtinHandler: RuntimeHandler = async ({ request }) => {
+  const key = request.handlerKey.replace(/^builtin\./, "").trim().toLowerCase();
+  const now = new Date(request.context.now);
+  if (!Number.isFinite(now.getTime())) throw new HandlerInputError("invalid_now");
+  if (key === "current_year") return now.getUTCFullYear();
+  if (key === "current_iso_date") return now.toISOString().slice(0, 10);
+  if (key === "current_iso_datetime") return now.toISOString();
+  if (key === "site_key") return request.context.siteKey;
+  if (key === "release_channel") return request.context.releaseChannel;
+  if (key === "static_text") return asNonEmptyString(functionConfig(request).value) ?? "";
+  throw new HandlerInputError("unsupported_builtin_handler");
+};
+
+const cmsUpdatesHandler: RuntimeHandler = async ({ request, env, dependencies }) => {
+  let query: JsonRecord = {};
+  try {
+    const outbound = outboundConfig(request);
+    if (outbound.service !== "cms_updates") throw new HandlerInputError("handler_service_mismatch");
+    const auth = authenticationMode(outbound);
+    query = buildCmsUpdatesQuery(outbound.query as JsonRecord, request.context.page);
+    const authorization = auth === "user-or-service"
+      ? asBearerAuthorization(request.context.authorization)
+      : undefined;
+    const data = await executeGraphQL(
+      env,
+      dependencies.fetch ?? fetch,
+      CMS_UPDATES_MUTATION,
+      { input: { query } },
+      { authorization },
+    );
+    const result = extractActionResult(data, CMS_UPDATES_ACTION);
+    if (!isRecord(result) || !Array.isArray(result.items) || !isRecord(result.pagination)) {
+      throw new HandlerInputError("invalid_action_result");
+    }
+    const limit = query.limit as number;
+    const offset = query.offset as number;
+    const items = result.items.slice(0, limit);
+    const total = result.pagination.total;
+    if (!Number.isSafeInteger(total) || (total as number) < 0) {
+      throw new HandlerInputError("invalid_action_pagination");
+    }
+    return {
+      ...result,
+      items,
+      pagination: { ...result.pagination, count: items.length, total, limit, offset },
+    };
+  } catch (error) {
+    console.error("ssr_function_handler_failed", {
+      handler: "outbound.cms_updates",
+      tokenKey: request.tokenKey,
+      code: error instanceof HandlerInputError ? error.code : "service_request_failed",
+    });
+    return emptyCmsUpdatesResult(query);
+  }
+};
+
+const cmsProductsHandler: RuntimeHandler = async ({ request, env, dependencies }) => {
+  try {
+    const outbound = outboundConfig(request);
+    if (outbound.service !== "cms_products") throw new HandlerInputError("handler_service_mismatch");
+    if (authenticationMode(outbound) !== "service") {
+      throw new HandlerInputError("forbidden_authentication_mode");
+    }
+    const query = buildCmsProductsQuery(outbound.query as JsonRecord, request.context.page);
+    const data = await executeGraphQL(
+      env,
+      dependencies.fetch ?? fetch,
+      CMS_PRODUCTS_MUTATION,
+      { input: { query } },
+    );
+    const result = extractActionResult(data, CMS_PRODUCTS_ACTION);
+    if (
+      !isRecord(result)
+      || result.ok !== true
+      || !Array.isArray(result.items)
+      || !Array.isArray(result.featured)
+      || (result.currently_building !== null && !isRecord(result.currently_building))
+    ) {
+      throw new HandlerInputError("invalid_action_result");
+    }
+    const limit = query.limit as number;
+    return {
+      ok: true,
+      items: result.items.slice(0, limit),
+      featured: result.featured.slice(0, limit),
+      currently_building: result.currently_building,
+    };
+  } catch (error) {
+    console.error("ssr_function_handler_failed", {
+      handler: "outbound.cms_products",
+      tokenKey: request.tokenKey,
+      code: error instanceof HandlerInputError ? error.code : "service_request_failed",
+    });
+    return emptyCmsProductsResult();
+  }
+};
+
+const cmsChangelogHandler: RuntimeHandler = async ({ request, dependencies }) => {
+  let query: JsonRecord = {};
+  try {
+    const outbound = outboundConfig(request);
+    if (outbound.service !== "cms_changelog") throw new HandlerInputError("handler_service_mismatch");
+    if (authenticationMode(outbound) !== "service") {
+      throw new HandlerInputError("forbidden_authentication_mode");
+    }
+    query = Object.fromEntries(Object.entries(outbound.query as JsonRecord).map(([key, value]) => [
+      key,
+      resolveRequestTemplateValue(value, request.context.page),
+    ]));
+    const fetcher = dependencies.fetch;
+    return fetcher
+      ? requestChangelog(query, async () => {
+          const { createChangelogFeedLoader } = await import("./changelog");
+          return createChangelogFeedLoader(fetcher)();
+        })
+      : requestChangelog(query);
+  } catch (error) {
+    console.error("ssr_function_handler_failed", {
+      handler: "outbound.cms_changelog",
+      tokenKey: request.tokenKey,
+      code: error instanceof HandlerInputError ? error.code : "service_request_failed",
+    });
+    return unavailableChangelogResult(query);
+  }
+};
+
+const handlers: Readonly<Record<string, RuntimeHandler>> = Object.freeze({
+  "builtin.current_year": builtinHandler,
+  "builtin.current_iso_date": builtinHandler,
+  "builtin.current_iso_datetime": builtinHandler,
+  "builtin.site_key": builtinHandler,
+  "builtin.release_channel": builtinHandler,
+  "builtin.static_text": builtinHandler,
+  "outbound.cms_updates": cmsUpdatesHandler,
+  "outbound.cms_products": cmsProductsHandler,
+  "outbound.cms_changelog": cmsChangelogHandler,
+});
+
+export function resolveHandlerName(request: ResolveRequest): string | undefined {
+  const explicit = request.handlerKey.trim();
+  if (request.functionKind === "runtime") return explicit || undefined;
+  if (request.functionKind === "builtin") {
+    return explicit.startsWith("builtin.") ? explicit : `builtin.${explicit}`;
+  }
+  if (request.functionKind === "outbound") {
+    const config = functionConfig(request);
+    const outbound = isRecord(config.outbound) ? config.outbound : undefined;
+    const service = asNonEmptyString(outbound?.service);
+    return service ? `outbound.${service}` : undefined;
+  }
+  return undefined;
+}
+
+export async function resolveRegisteredFunction(context: HandlerContext): Promise<unknown> {
+  const handlerName = resolveHandlerName(context.request);
+  const handler = handlerName ? handlers[handlerName] : undefined;
+  if (!handlerName || !handler) throw new HandlerInputError("handler_not_registered");
+  return handler({
+    ...context,
+    request: { ...context.request, handlerKey: handlerName },
+  });
+}
+
+export const registeredHandlers = Object.freeze(Object.keys(handlers));

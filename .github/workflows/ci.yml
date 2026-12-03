@@ -1,0 +1,33 @@
+name: Shared SSR runtime checks
+
+on:
+  pull_request:
+  push:
+    branches:
+      - prod
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8
+      - uses: actions/setup-node@6044e13b5dc448c55e2357c09f80417699197238
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm run check
+      - name: Bundle preview Worker
+        run: WRANGLER_LOG=error npx wrangler deploy --dry-run --env preview --outdir /tmp/cloudflare-ssr-functions-preview
+      - name: Bundle production Worker
+        run: WRANGLER_LOG=error npx wrangler deploy --dry-run --env production --outdir /tmp/cloudflare-ssr-functions-production
+      - name: Validate Terraform
+        env:
+          TERRAFORM_IMAGE: hashicorp/terraform@sha256:3abcdb56739bf9c61a0290cfd1a2e41ef9c3799c0e6fa7f3c467f883367d3ecb
+        run: |
+          docker run --rm -v "$PWD/terraform:/workspace:ro" "$TERRAFORM_IMAGE" -chdir=/workspace fmt -check -recursive
+          docker run --rm -v "$PWD/terraform:/source:ro" --entrypoint sh "$TERRAFORM_IMAGE" -c 'cp -R /source /tmp/work && cd /tmp/work && terraform init -backend=false -input=false && terraform validate'

@@ -1,0 +1,24 @@
+{
+  "name": "cloudflare-ssr-functions",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "esbuild test/runtime.test.ts --bundle --platform=node --format=esm --outfile=/tmp/cloudflare-ssr-functions.test.mjs && node --test /tmp/cloudflare-ssr-functions.test.mjs",
+    "check": "tsc --noEmit && esbuild test/runtime.test.ts --bundle --platform=node --format=esm --outfile=/tmp/cloudflare-ssr-functions.test.mjs && node --test /tmp/cloudflare-ssr-functions.test.mjs",
+    "dev": "wrangler dev --env preview",
+    "deploy:preview": "WRANGLER_LOG=error wrangler deploy --env preview",
+    "deploy:production": "WRANGLER_LOG=error wrangler deploy --env production"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "^5.20260926.1",
+    "@types/node": "^22.10.0",
+    "esbuild": "^0.28.1",
+    "typescript": "^5.9.2",
+    "wrangler": "^4.158.0"
+  },
+  "overrides": {
+    "ws": "^8.23.0"
+  }
+}
