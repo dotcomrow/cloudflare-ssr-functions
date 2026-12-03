@@ -12,6 +12,7 @@ import { executeGraphQL } from "./graphql";
 
 const CMS_UPDATES_ACTION = "gravitee_cms_content_resolver_api_list_cms_updates_updates_get";
 const CMS_PRODUCTS_ACTION = "gravitee_cms_content_resolver_api_list_cms_products_products_get";
+const NOTIFICATION_ENROLLMENT_ACTION = "gravitee_platform_notification_api_resolvebrowsersubscription";
 const CMS_UPDATES_PAGE_SIZE = 5;
 const CMS_UPDATES_DEFAULT_LIMIT = CMS_UPDATES_PAGE_SIZE;
 const CMS_UPDATES_MAX_CONFIGURED_LIMIT = 100;
@@ -28,6 +29,12 @@ const CMS_UPDATES_MUTATION = `
 const CMS_PRODUCTS_MUTATION = `
   mutation ListCmsProducts($input: json) {
     ${CMS_PRODUCTS_ACTION}(input: $input)
+  }
+`;
+
+const NOTIFICATION_ENROLLMENT_MUTATION = `
+  mutation ResolveNotificationEnrollment($input: json!) {
+    ${NOTIFICATION_ENROLLMENT_ACTION}(input: $input)
   }
 `;
 
@@ -236,6 +243,42 @@ function emptyCmsProductsResult(): JsonRecord {
   return { ok: false, items: [], featured: [], currently_building: null };
 }
 
+function emptyNotificationEnrollmentResult(): JsonRecord {
+  return { available: false, permission: "default" };
+}
+
+function decodeBrowserSubscriptionProof(value: unknown): {
+  encoded: string;
+  subscriptionId: string;
+  installationId: string;
+} | undefined {
+  const encoded = asNonEmptyString(value);
+  if (
+    !encoded
+    || encoded.length < 40
+    || encoded.length > 2048
+    || !/^[A-Za-z0-9_-]+$/.test(encoded)
+  ) return undefined;
+  try {
+    const normalized = encoded.replaceAll("-", "+").replaceAll("_", "/");
+    const binary = atob(normalized.padEnd(Math.ceil(normalized.length / 4) * 4, "="));
+    const decoded = new TextDecoder().decode(
+      Uint8Array.from(binary, (character) => character.charCodeAt(0)),
+    );
+    const parsed = JSON.parse(decoded) as unknown;
+    if (!isRecord(parsed)) return undefined;
+    const subscriptionId = asNonEmptyString(parsed.subscriptionId);
+    const installationId = asNonEmptyString(parsed.installationId);
+    const secret = asNonEmptyString(parsed.secret);
+    if (!subscriptionId || !installationId || !secret || secret.length < 32 || secret.length > 512) {
+      return undefined;
+    }
+    return { encoded, subscriptionId, installationId };
+  } catch {
+    return undefined;
+  }
+}
+
 function extractActionResult(data: JsonRecord, action: string): unknown {
   let result = data[action];
   if (typeof result === "string") {
@@ -374,6 +417,73 @@ const cmsChangelogHandler: RuntimeHandler = async ({ request, dependencies }) =>
   }
 };
 
+const notificationEnrollmentHandler: RuntimeHandler = async ({ request, env, dependencies }) => {
+  const fallback = emptyNotificationEnrollmentResult();
+  try {
+    const outbound = outboundConfig(request);
+    if (outbound.service !== "notification_enrollment") {
+      throw new HandlerInputError("handler_service_mismatch");
+    }
+    if (authenticationMode(outbound) !== "service") {
+      throw new HandlerInputError("forbidden_authentication_mode");
+    }
+    if (Object.keys(outbound.query as JsonRecord).length !== 0) {
+      throw new HandlerInputError("unsupported_query_field");
+    }
+    const proof = decodeBrowserSubscriptionProof(request.context.browserSubscriptionProof);
+    if (!proof) return fallback;
+    const data = await executeGraphQL(
+      env,
+      dependencies.fetch ?? fetch,
+      NOTIFICATION_ENROLLMENT_MUTATION,
+      { input: { body: {
+        browser_subscription_id: proof.subscriptionId,
+        browser_installation_id: proof.installationId,
+      } } },
+      { browserSubscriptionProof: proof.encoded },
+    );
+    const rawResult = extractActionResult(data, NOTIFICATION_ENROLLMENT_ACTION);
+    const envelope = isRecord(rawResult) ? rawResult : undefined;
+    const result = isRecord(envelope?.body) ? envelope.body : envelope;
+    if (
+      !result
+      || result.ok === false
+      || asNonEmptyString(result.browser_subscription_id) !== proof.subscriptionId
+      || asNonEmptyString(result.browser_installation_id) !== proof.installationId
+    ) {
+      throw new HandlerInputError("invalid_action_result");
+    }
+    const permission = asNonEmptyString(result.permission);
+    if (!permission || !["default", "denied", "granted", "unsupported"].includes(permission)) {
+      throw new HandlerInputError("invalid_permission");
+    }
+    const status = asNonEmptyString(result.status);
+    const email = asNonEmptyString(result.user_email);
+    const emailValidationId = asNonEmptyString(result.email_validation_id);
+    const emailValidationStatus = asNonEmptyString(result.email_validation_status);
+    return {
+      available: status === "active" && permission === "granted",
+      permission,
+      ...(email ? { email: email.slice(0, 254) } : {}),
+      ...(emailValidationId ? { emailValidationId: emailValidationId.slice(0, 128) } : {}),
+      ...(emailValidationStatus
+        && ["pending", "validated", "failed", "expired"].includes(emailValidationStatus)
+        ? { emailValidationStatus }
+        : {}),
+      ...(typeof result.routine_notifications_enabled === "boolean"
+        ? { routineNotificationsEnabled: result.routine_notifications_enabled }
+        : {}),
+    };
+  } catch (error) {
+    console.error("ssr_function_handler_failed", {
+      handler: "outbound.notification_enrollment",
+      tokenKey: request.tokenKey,
+      code: error instanceof HandlerInputError ? error.code : "service_request_failed",
+    });
+    return fallback;
+  }
+};
+
 const handlers: Readonly<Record<string, RuntimeHandler>> = Object.freeze({
   "builtin.current_year": builtinHandler,
   "builtin.current_iso_date": builtinHandler,
@@ -384,6 +494,7 @@ const handlers: Readonly<Record<string, RuntimeHandler>> = Object.freeze({
   "outbound.cms_updates": cmsUpdatesHandler,
   "outbound.cms_products": cmsProductsHandler,
   "outbound.cms_changelog": cmsChangelogHandler,
+  "outbound.notification_enrollment": notificationEnrollmentHandler,
 });
 
 export function resolveHandlerName(request: ResolveRequest): string | undefined {

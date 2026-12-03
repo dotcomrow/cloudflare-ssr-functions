@@ -115,6 +115,7 @@ async function fetchServiceToken(env: RuntimeEnv, fetcher: typeof fetch): Promis
 
 export type GraphQLRequestOptions = {
   authorization?: string;
+  browserSubscriptionProof?: string;
   timeoutMs?: number;
   maxResponseBytes?: number;
 };
@@ -142,6 +143,7 @@ export async function executeGraphQL(
   const suppliedAuthorization = asBearerAuthorization(options.authorization);
   const authorization = suppliedAuthorization
     ?? `Bearer ${await fetchServiceToken(env, fetcher)}`;
+  const browserSubscriptionProof = asNonEmptyString(options.browserSubscriptionProof);
 
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), timeoutMs);
@@ -153,6 +155,9 @@ export async function executeGraphQL(
         accept: "application/json",
         authorization,
         "cache-control": "no-cache, no-store, max-age=0",
+        ...(browserSubscriptionProof
+          ? { "X-Suncoast-Browser-Subscription-Proof": browserSubscriptionProof }
+          : {}),
       },
       body: JSON.stringify({ query, variables }),
       redirect: "error",

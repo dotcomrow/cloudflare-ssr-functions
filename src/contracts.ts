@@ -8,6 +8,7 @@ export type ResolveContext = {
   now: string;
   page: JsonRecord;
   authorization?: string;
+  browserSubscriptionProof?: string;
 };
 
 export type ResolveRequest = {

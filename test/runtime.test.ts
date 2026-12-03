@@ -225,3 +225,98 @@ test("migrated changelog executes without credentials and preserves filtering", 
   assert.deepEqual(value.selected, { type: "fix", product: "", q: "preferences" });
   assert.equal(calls, 1);
 });
+
+test("notification enrollment resolves private browser ownership state server-side", async () => {
+  resetGraphQLTokenCacheForTests();
+  const proof = Buffer.from(JSON.stringify({
+    subscriptionId: "subscription-1",
+    installationId: "installation-1",
+    secret: "s".repeat(40),
+  })).toString("base64url");
+  let proofHeader = "";
+  let variables: Record<string, unknown> | undefined;
+  const env: RuntimeEnv = {
+    AUTH_TOKEN_URL: "https://auth.example.test/token",
+    AUTH_AUDIENCE: "graphql-api",
+    AUTH_CLIENT_ID: "client",
+    AUTH_CLIENT_SECRET: "secret",
+    GRAPHQL: {
+      async fetch(_input, init) {
+        proofHeader = new Headers(init?.headers).get("x-suncoast-browser-subscription-proof") ?? "";
+        const request = JSON.parse(String(init?.body)) as { variables: Record<string, unknown> };
+        variables = request.variables;
+        return Response.json({ data: {
+          gravitee_platform_notification_api_resolvebrowsersubscription: {
+            ok: true,
+            browser_subscription_id: "subscription-1",
+            browser_installation_id: "installation-1",
+            status: "active",
+            permission: "granted",
+            user_email: "person@example.com",
+            email_validation_id: "validation-1",
+            email_validation_status: "validated",
+            routine_notifications_enabled: true,
+            notification_link: { secret_metadata: "must-not-be-exposed" },
+          },
+        } });
+      },
+    },
+  };
+  const fetcher: typeof fetch = async () => Response.json({ access_token: "service-token", expires_in: 300 });
+  const body = requestBody({
+    tokenKey: "system.participation_enrollment",
+    functionKind: "runtime",
+    handlerKey: "outbound.notification_enrollment",
+    functionConfig: { outbound: {
+      service: "notification_enrollment",
+      authentication: "service",
+      query: {},
+    } },
+    outputType: "json",
+    context: {
+      siteKey: "external",
+      releaseChannel: "preview",
+      now: "2026-12-03T12:00:00.000Z",
+      page: { path: "/updates", query: {}, params: {} },
+      browserSubscriptionProof: proof,
+    },
+  });
+  const { response, payload } = await invoke(body, env, fetcher);
+  assert.equal(response.status, 200);
+  assert.equal(proofHeader, proof);
+  assert.deepEqual(variables, { input: { body: {
+    browser_subscription_id: "subscription-1",
+    browser_installation_id: "installation-1",
+  } } });
+  assert.deepEqual(payload.value, {
+    available: true,
+    permission: "granted",
+    email: "person@example.com",
+    emailValidationId: "validation-1",
+    emailValidationStatus: "validated",
+    routineNotificationsEnabled: true,
+  });
+  assert.equal(JSON.stringify(payload).includes("must-not-be-exposed"), false);
+  assert.equal(JSON.stringify(payload).includes("s".repeat(40)), false);
+});
+
+test("notification enrollment safely renders unregistered state without a proof cookie", async () => {
+  let calls = 0;
+  const body = requestBody({
+    tokenKey: "system.participation_enrollment",
+    functionKind: "runtime",
+    handlerKey: "outbound.notification_enrollment",
+    functionConfig: { outbound: {
+      service: "notification_enrollment",
+      authentication: "service",
+      query: {},
+    } },
+    outputType: "json",
+  });
+  const { payload } = await invoke(body, {}, async () => {
+    calls += 1;
+    throw new Error("must not fetch");
+  });
+  assert.deepEqual(payload.value, { available: false, permission: "default" });
+  assert.equal(calls, 0);
+});
