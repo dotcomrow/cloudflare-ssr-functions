@@ -41,6 +41,17 @@ function parseResolveRequest(value: unknown): ResolveRequest | undefined {
     return undefined;
   }
   const authorization = asNonEmptyString(value.context.authorization);
+  const browserSubscriptionProof = asNonEmptyString(value.context.browserSubscriptionProof);
+  if (
+    browserSubscriptionProof
+    && (
+      browserSubscriptionProof.length < 40
+      || browserSubscriptionProof.length > 2048
+      || !/^[A-Za-z0-9_-]+$/.test(browserSubscriptionProof)
+    )
+  ) {
+    return undefined;
+  }
   return {
     version: 1,
     tokenKey,
@@ -54,6 +65,7 @@ function parseResolveRequest(value: unknown): ResolveRequest | undefined {
       now,
       page: value.context.page,
       ...(authorization ? { authorization } : {}),
+      ...(browserSubscriptionProof ? { browserSubscriptionProof } : {}),
     },
   };
 }
