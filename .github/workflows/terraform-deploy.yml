@@ -25,7 +25,7 @@ jobs:
     env:
       TF_CLOUD_ORGANIZATION: ${{ github.repository_owner }}
       TF_API_TOKEN: ${{ secrets.TFE_TOKEN }}
-      TFE_PROJECT: ${{ vars.TFE_PROJECT }}
+      TFE_PROJECT: ${{ vars.TFE_PROJECT || 'Suncoast Systems Cloudflare Platform' }}
       TFC_WORKSPACE_PRODUCTION: ${{ vars.TFC_WORKSPACE_PRODUCTION }}
       TFC_WORKSPACE_PREVIEW: ${{ vars.TFC_WORKSPACE_PREVIEW }}
       TF_REGISTRY_CLIENT_TIMEOUT: "120"
