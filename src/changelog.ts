@@ -301,10 +301,13 @@ export function buildChangelogResult(snapshot: FeedSnapshot, query: Query, unava
   });
 
   const total = matches.length;
-  const pageCount = Math.max(1, Math.ceil(total / query.limit));
+  const matchingDays = [...new Set(matches.map((item) => item.datetime.slice(0, 10)))];
+  const totalDays = matchingDays.length;
+  const pageCount = Math.max(1, Math.ceil(totalDays / query.limit));
   const page = Math.min(query.page, pageCount);
   const offset = (page - 1) * query.limit;
-  const items = matches.slice(offset, offset + query.limit);
+  const visibleDays = new Set(matchingDays.slice(offset, offset + query.limit));
+  const items = matches.filter((item) => visibleDays.has(item.datetime.slice(0, 10)));
   const groups: { label: string; releases: typeof items }[] = [];
   for (const item of items) {
     const label = monthFormat.format(new Date(item.datetime));
@@ -341,6 +344,8 @@ export function buildChangelogResult(snapshot: FeedSnapshot, query: Query, unava
       total,
       limit: query.limit,
       offset,
+      day_count: visibleDays.size,
+      total_days: totalDays,
       page,
       page_count: pageCount,
       label: `Page ${page} of ${pageCount}`,

@@ -27,6 +27,10 @@ deploys this Worker, not the shell.
 The token name is intentionally independent from the handler name. Any
 published Directus `system.*` token can reference a registered handler.
 
+The changelog handler paginates by distinct UTC release day rather than by
+individual entry. Its `limit` defaults to 10 days, and every matching release
+from a selected day stays together on the same page.
+
 ## Commands
 
 ```bash
