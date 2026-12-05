@@ -1,7 +1,11 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { createRuntimeWorker } from "../src/index";
-import { changelogConstants } from "../src/changelog";
+import {
+  changelogConstants,
+  parseChangelogFeed,
+  requestChangelog,
+} from "../src/changelog";
 import { resetGraphQLTokenCacheForTests } from "../src/graphql";
 import type { RuntimeEnv } from "../src/contracts";
 
@@ -224,6 +228,54 @@ test("migrated changelog executes without credentials and preserves filtering", 
   assert.equal(value.items.length, 1);
   assert.deepEqual(value.selected, { type: "fix", product: "", q: "preferences" });
   assert.equal(calls, 1);
+});
+
+test("changelog pagination keeps all releases from the same UTC day together", async () => {
+  const entries = Array.from({ length: 12 }, (_, index) => {
+    const day = String(12 - index).padStart(2, "0");
+    return {
+      slug: `website-daily-${(index + 1).toString(16).padStart(12, "0")}`,
+      product_key: "website",
+      product_label: "Website",
+      version: `1.0.${12 - index}`,
+      title: `Daily update ${day}`,
+      summary: `Changes for December ${day}`,
+      released_at: `2026-12-${day}T12:00:00Z`,
+      changes: [{ type_key: "improvement", title: `Improvement ${day}` }],
+    };
+  });
+  entries.push({
+    slug: "website-extra-00000000000d",
+    product_key: "website",
+    product_label: "Website",
+    version: "1.1.0",
+    title: "Second release on December 12",
+    summary: "Another release from the same day",
+    released_at: "2026-12-12T08:00:00Z",
+    changes: [{ type_key: "fix", title: "Same-day fix" }],
+  });
+  const parsed = parseChangelogFeed({ schema_version: 1, entries });
+
+  const first = await requestChangelog(
+    { limit: 10, page: 1 },
+    async () => ({ entries: parsed, stale: false }),
+  );
+  assert.equal(first.items.length, 11);
+  assert.equal(first.pagination.day_count, 10);
+  assert.equal(first.pagination.total_days, 12);
+  assert.equal(first.pagination.total, 13);
+  assert.equal(first.pagination.page_count, 2);
+  assert.equal(first.pagination.next_href, "/changelog?page=2");
+  assert.equal(new Set(first.items.map((item) => item.datetime.slice(0, 10))).size, 10);
+
+  const second = await requestChangelog(
+    { limit: 10, page: 2 },
+    async () => ({ entries: parsed, stale: false }),
+  );
+  assert.equal(second.items.length, 2);
+  assert.equal(second.pagination.day_count, 2);
+  assert.equal(second.pagination.offset, 10);
+  assert.equal(second.pagination.previous_href, "/changelog");
 });
 
 test("notification enrollment resolves private browser ownership state server-side", async () => {
