@@ -13,6 +13,7 @@ import { executeGraphQL } from "./graphql";
 const CMS_UPDATES_ACTION = "gravitee_cms_content_resolver_api_list_cms_updates_updates_get";
 const CMS_PRODUCTS_ACTION = "gravitee_cms_content_resolver_api_list_cms_products_products_get";
 const NOTIFICATION_ENROLLMENT_ACTION = "gravitee_platform_notification_api_resolvebrowsersubscription";
+const PUBLIC_STATUS_ACTION = "gravitee_runtime_status_api_hasurafetchruntimestatus";
 const CMS_UPDATES_PAGE_SIZE = 5;
 const CMS_UPDATES_DEFAULT_LIMIT = CMS_UPDATES_PAGE_SIZE;
 const CMS_UPDATES_MAX_CONFIGURED_LIMIT = 100;
@@ -35,6 +36,12 @@ const CMS_PRODUCTS_MUTATION = `
 const NOTIFICATION_ENROLLMENT_MUTATION = `
   mutation ResolveNotificationEnrollment($input: json!) {
     ${NOTIFICATION_ENROLLMENT_ACTION}(input: $input)
+  }
+`;
+
+const PUBLIC_STATUS_MUTATION = `
+  mutation ResolvePublicStatus($input: json!) {
+    ${PUBLIC_STATUS_ACTION}(input: $input)
   }
 `;
 
@@ -245,6 +252,78 @@ function emptyCmsProductsResult(): JsonRecord {
 
 function emptyNotificationEnrollmentResult(): JsonRecord {
   return { available: false, permission: "default" };
+}
+
+function emptyPublicStatusResult(now: string): JsonRecord {
+  return {
+    ok: false,
+    generated_at: now,
+    overall_status: "unknown",
+    counts: {
+      components: 0,
+      operational: 0,
+      degraded: 0,
+      outage: 0,
+      maintenance: 0,
+      unknown: 0,
+    },
+    components: [],
+    message: "Current status is temporarily unavailable.",
+  };
+}
+
+const PUBLIC_STATUSES = new Set(["operational", "degraded", "outage", "maintenance", "unknown"]);
+
+function sanitizePublicStatusResult(value: unknown): JsonRecord {
+  if (!isRecord(value) || value.ok !== true || !Array.isArray(value.components)) {
+    throw new HandlerInputError("invalid_action_result");
+  }
+  const overallStatus = asNonEmptyString(value.overall_status);
+  const generatedAt = asNonEmptyString(value.generated_at);
+  if (!overallStatus || !PUBLIC_STATUSES.has(overallStatus) || !generatedAt || !Number.isFinite(Date.parse(generatedAt))) {
+    throw new HandlerInputError("invalid_action_result");
+  }
+  const components = value.components.slice(0, 200).map((entry) => {
+    if (!isRecord(entry)) throw new HandlerInputError("invalid_action_result");
+    const key = asNonEmptyString(entry.key);
+    const name = asNonEmptyString(entry.name);
+    const status = asNonEmptyString(entry.status);
+    if (!key || !name || !status || !PUBLIC_STATUSES.has(status)) {
+      throw new HandlerInputError("invalid_action_result");
+    }
+    const description = asNonEmptyString(entry.description);
+    const groupKey = asNonEmptyString(entry.group_key);
+    const groupLabel = asNonEmptyString(entry.group_label);
+    const message = asNonEmptyString(entry.message);
+    const lastCheckedAt = asNonEmptyString(entry.last_checked_at);
+    return {
+      key: key.slice(0, 128),
+      name: name.slice(0, 160),
+      status,
+      ...(description ? { description: description.slice(0, 600) } : {}),
+      ...(groupKey ? { group_key: groupKey.slice(0, 128) } : {}),
+      ...(groupLabel ? { group_label: groupLabel.slice(0, 160) } : {}),
+      ...(message ? { message: message.slice(0, 600) } : {}),
+      ...(lastCheckedAt && Number.isFinite(Date.parse(lastCheckedAt))
+        ? { last_checked_at: lastCheckedAt }
+        : {}),
+    };
+  });
+  const count = (status: string) => components.filter((component) => component.status === status).length;
+  return {
+    ok: true,
+    generated_at: generatedAt,
+    overall_status: overallStatus,
+    counts: {
+      components: components.length,
+      operational: count("operational"),
+      degraded: count("degraded"),
+      outage: count("outage"),
+      maintenance: count("maintenance"),
+      unknown: count("unknown"),
+    },
+    components,
+  };
 }
 
 function decodeBrowserSubscriptionProof(value: unknown): {
@@ -484,6 +563,40 @@ const notificationEnrollmentHandler: RuntimeHandler = async ({ request, env, dep
   }
 };
 
+const publicStatusHandler: RuntimeHandler = async ({ request, env, dependencies }) => {
+  const fallback = emptyPublicStatusResult(request.context.now);
+  try {
+    const outbound = outboundConfig(request);
+    if (outbound.service !== "public_status") {
+      throw new HandlerInputError("handler_service_mismatch");
+    }
+    if (authenticationMode(outbound) !== "service") {
+      throw new HandlerInputError("forbidden_authentication_mode");
+    }
+    if (Object.keys(outbound.query as JsonRecord).length !== 0) {
+      throw new HandlerInputError("unsupported_query_field");
+    }
+    const data = await executeGraphQL(
+      env,
+      dependencies.fetch ?? fetch,
+      PUBLIC_STATUS_MUTATION,
+      { input: {
+        action: "public_summary",
+        site_key: request.context.siteKey,
+        release_channel: request.context.releaseChannel,
+      } },
+    );
+    return sanitizePublicStatusResult(extractActionResult(data, PUBLIC_STATUS_ACTION));
+  } catch (error) {
+    console.error("ssr_function_handler_failed", {
+      handler: "outbound.public_status",
+      tokenKey: request.tokenKey,
+      code: error instanceof HandlerInputError ? error.code : "service_request_failed",
+    });
+    return fallback;
+  }
+};
+
 const handlers: Readonly<Record<string, RuntimeHandler>> = Object.freeze({
   "builtin.current_year": builtinHandler,
   "builtin.current_iso_date": builtinHandler,
@@ -495,6 +608,7 @@ const handlers: Readonly<Record<string, RuntimeHandler>> = Object.freeze({
   "outbound.cms_products": cmsProductsHandler,
   "outbound.cms_changelog": cmsChangelogHandler,
   "outbound.notification_enrollment": notificationEnrollmentHandler,
+  "outbound.public_status": publicStatusHandler,
 });
 
 export function resolveHandlerName(request: ResolveRequest): string | undefined {

@@ -320,3 +320,109 @@ test("notification enrollment safely renders unregistered state without a proof 
   assert.deepEqual(payload.value, { available: false, permission: "default" });
   assert.equal(calls, 0);
 });
+
+test("public status resolves through the runtime status action and exposes only public fields", async () => {
+  resetGraphQLTokenCacheForTests();
+  let variables: Record<string, unknown> | undefined;
+  const env: RuntimeEnv = {
+    AUTH_TOKEN_URL: "https://auth.example.test/token",
+    AUTH_AUDIENCE: "graphql-api",
+    AUTH_CLIENT_ID: "client",
+    AUTH_CLIENT_SECRET: "secret",
+    GRAPHQL: {
+      async fetch(_input, init) {
+        const request = JSON.parse(String(init?.body)) as { variables: Record<string, unknown> };
+        variables = request.variables;
+        return Response.json({ data: {
+          gravitee_runtime_status_api_hasurafetchruntimestatus: {
+            ok: true,
+            generated_at: "2026-12-05T16:00:00.000Z",
+            overall_status: "degraded",
+            counts: { components: 999, operational: 999 },
+            components: [{
+              key: "public-site",
+              name: "Public website",
+              description: "Website delivery",
+              group_key: "web",
+              group_label: "Web",
+              status: "degraded",
+              message: "Some requests are slower than expected.",
+              last_checked_at: "2026-12-05T15:59:58.000Z",
+              source_config: { url: "http://internal-service", authorization: "secret" },
+              raw_error: "must-not-be-exposed",
+            }],
+          },
+        } });
+      },
+    },
+  };
+  const fetcher: typeof fetch = async () => Response.json({ access_token: "service-token", expires_in: 300 });
+  const body = requestBody({
+    tokenKey: "system.public_status",
+    functionKind: "runtime",
+    handlerKey: "outbound.public_status",
+    functionConfig: { outbound: {
+      service: "public_status",
+      authentication: "service",
+      query: {},
+    } },
+    outputType: "json",
+  });
+  const { response, payload } = await invoke(body, env, fetcher);
+  assert.equal(response.status, 200);
+  assert.deepEqual(variables, { input: {
+    action: "public_summary",
+    site_key: "external",
+    release_channel: "preview",
+  } });
+  const serialized = JSON.stringify(payload.value);
+  assert.equal(serialized.includes("internal-service"), false);
+  assert.equal(serialized.includes("must-not-be-exposed"), false);
+  assert.deepEqual(payload.value, {
+    ok: true,
+    generated_at: "2026-12-05T16:00:00.000Z",
+    overall_status: "degraded",
+    counts: { components: 1, operational: 0, degraded: 1, outage: 0, maintenance: 0, unknown: 0 },
+    components: [{
+      key: "public-site",
+      name: "Public website",
+      status: "degraded",
+      description: "Website delivery",
+      group_key: "web",
+      group_label: "Web",
+      message: "Some requests are slower than expected.",
+      last_checked_at: "2026-12-05T15:59:58.000Z",
+    }],
+  });
+});
+
+test("public status renders an honest unknown state when the action fails", async () => {
+  resetGraphQLTokenCacheForTests();
+  const env: RuntimeEnv = {
+    AUTH_TOKEN_URL: "https://auth.example.test/token",
+    AUTH_AUDIENCE: "graphql-api",
+    AUTH_CLIENT_ID: "client",
+    AUTH_CLIENT_SECRET: "secret",
+    GRAPHQL: {
+      async fetch() {
+        return Response.json({ errors: [{ message: "unavailable" }] });
+      },
+    },
+  };
+  const body = requestBody({
+    tokenKey: "system.public_status",
+    functionKind: "runtime",
+    handlerKey: "outbound.public_status",
+    functionConfig: { outbound: { service: "public_status", authentication: "service", query: {} } },
+    outputType: "json",
+  });
+  const { payload } = await invoke(body, env, async () => Response.json({ access_token: "service-token", expires_in: 300 }));
+  assert.deepEqual(payload.value, {
+    ok: false,
+    generated_at: "2026-12-02T12:00:00.000Z",
+    overall_status: "unknown",
+    counts: { components: 0, operational: 0, degraded: 0, outage: 0, maintenance: 0, unknown: 0 },
+    components: [],
+    message: "Current status is temporarily unavailable.",
+  });
+});

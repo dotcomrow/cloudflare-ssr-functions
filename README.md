@@ -21,6 +21,8 @@ deploys this Worker, not the shell.
 - `outbound.cms_updates`
 - `outbound.cms_products`
 - `outbound.cms_changelog`
+- `outbound.notification_enrollment`
+- `outbound.public_status`
 
 The token name is intentionally independent from the handler name. Any
 published Directus `system.*` token can reference a registered handler.
