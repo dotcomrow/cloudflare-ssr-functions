@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { createLocalJWKSet, exportJWK, generateKeyPair, SignJWT } from "jose";
+import { createMemberAppsHandler } from "../src/member-apps";
 import { createRuntimeWorker } from "../src/index";
 import {
   changelogConstants,
@@ -477,4 +479,51 @@ test("public status renders an honest unknown state when the action fails", asyn
     components: [],
     message: "Current status is temporarily unavailable.",
   });
+});
+
+test("member apps only include access granted to a verified website user", async () => {
+  const { privateKey, publicKey } = await generateKeyPair("RS256", { extractable: true });
+  const handler = createMemberAppsHandler(createLocalJWKSet({ keys: [await exportJWK(publicKey)] }));
+  const issuer = "https://auth.suncoast.systems/realms/external";
+  const product = {
+    key: "research", label: "Suncoast Signal",
+    launch_url: "https://billing-preview.suncoast.systems/launch/research",
+    required_roles: ["preview-testers"], any_of_roles: ["storage-1gb", "storage-5gb"],
+  };
+  const token = (roles: string[], options: { iss?: string; azp?: string; exp?: string; type?: string } = {}) =>
+    new SignJWT({ azp: options.azp ?? "auth-gateway-public", typ: options.type ?? "Bearer", suncoast_roles: roles })
+      .setProtectedHeader({ alg: "RS256" })
+      .setIssuer(options.iss ?? issuer).setSubject("test-viewer").setExpirationTime(options.exp ?? "5m")
+      .sign(privateKey);
+  async function lookup(authorization?: string, apps = [product]) {
+    return handler({
+      request: {
+        version: 1, tokenKey: "system.member_apps", functionKind: "runtime", handlerKey: "runtime.member_apps",
+        functionConfig: { apps },
+        context: { siteKey: "external", releaseChannel: "preview", now: new Date().toISOString(), page: {}, authorization },
+      },
+      env: {},
+      dependencies: {},
+    });
+  }
+  const empty = { signed_in: false, has_apps: false, apps: [], by_key: {} };
+  const noAccess = { ...empty, signed_in: true };
+  const member = { key: "research", label: "Suncoast Signal", href: product.launch_url };
+  const roles = ["Preview-Testers", "Storage-1GB"];
+  const memberAuthorization = "Bearer " + await token(roles);
+  assert.deepEqual((await invoke(requestBody({
+    tokenKey: "system.member_apps", functionKind: "runtime", handlerKey: "runtime.member_apps",
+  }))).payload.value, empty);
+  assert.deepEqual(await lookup(), empty);
+  assert.deepEqual(await lookup("Bearer invalid"), empty);
+  assert.deepEqual(await lookup("Bearer " + await token(roles, { iss: "https://other.test" })), empty);
+  assert.deepEqual(await lookup("Bearer " + await token(roles, { azp: "other-client" })), empty);
+  assert.deepEqual(await lookup("Bearer " + await token(roles, { exp: "0s" })), empty);
+  assert.deepEqual(await lookup("Bearer " + await token(roles, { type: "ID" })), empty);
+  assert.deepEqual(await lookup("Bearer " + await token(["preview-testers"])), noAccess);
+  assert.deepEqual(await lookup("Bearer " + await token(["storage-1gb", "production-app-users"])), noAccess);
+  assert.deepEqual(await lookup(memberAuthorization, [{ ...product, launch_url: "javascript:alert(1)" }]), noAccess);
+  assert.deepEqual(await lookup(memberAuthorization, [
+    { ...product, key: "other-app", required_roles: ["unowned-app"] }, product, product,
+  ]), { signed_in: true, has_apps: true, apps: [member], by_key: { research: member } });
 });

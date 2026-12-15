@@ -9,6 +9,7 @@ import {
   type RuntimeHandler,
 } from "./contracts";
 import { executeGraphQL } from "./graphql";
+import { createMemberAppsHandler } from "./member-apps";
 
 const CMS_UPDATES_ACTION = "gravitee_cms_content_resolver_api_list_cms_updates_updates_get";
 const CMS_PRODUCTS_ACTION = "gravitee_cms_content_resolver_api_list_cms_products_products_get";
@@ -609,6 +610,7 @@ const handlers: Readonly<Record<string, RuntimeHandler>> = Object.freeze({
   "outbound.cms_changelog": cmsChangelogHandler,
   "outbound.notification_enrollment": notificationEnrollmentHandler,
   "outbound.public_status": publicStatusHandler,
+  "runtime.member_apps": createMemberAppsHandler(),
 });
 
 export function resolveHandlerName(request: ResolveRequest): string | undefined {
