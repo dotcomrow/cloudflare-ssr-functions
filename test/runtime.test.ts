@@ -159,17 +159,27 @@ test("migrated updates functions interpolate request data and retain the five-it
       siteKey: "external",
       releaseChannel: "preview",
       now: "2026-12-02T12:00:00.000Z",
-      page: { query: { category: "platform", q: "preferences" }, params: {} },
+      page: {
+        path: "/updates",
+        query: { category: "platform", q: "preferences", cache_path: "/ignored" },
+        params: {},
+      },
     },
   });
   const { payload } = await invoke(base, env, fetcher);
   assert.deepEqual(queryInput, {
     category: "platform", q: "preferences", limit: 5, offset: 0,
-    site_key: "external", release_channel: "preview",
+    site_key: "external", release_channel: "preview", cache_path: "/updates",
   });
   const value = payload.value as { items: unknown[]; pagination: { count: number; total: number } };
   assert.equal(value.items.length, 5);
   assert.deepEqual(value.pagination, { total: 8, count: 5, limit: 5, offset: 0 });
+
+  await invoke({
+    ...base,
+    context: { ...base.context, page: { ...base.context.page, path: "/updates/a-story" } },
+  }, env, fetcher);
+  assert.equal(queryInput?.cache_path, "/updates/a-story");
 
   await invoke({ ...base, context: { ...base.context, releaseChannel: "prod" } }, env, fetcher);
   assert.deepEqual(queryInput, { category: "platform", q: "preferences", limit: 5, offset: 0 });
