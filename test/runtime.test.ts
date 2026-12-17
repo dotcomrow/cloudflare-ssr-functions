@@ -163,10 +163,23 @@ test("migrated updates functions interpolate request data and retain the five-it
     },
   });
   const { payload } = await invoke(base, env, fetcher);
-  assert.deepEqual(queryInput, { category: "platform", q: "preferences", limit: 5, offset: 0 });
+  assert.deepEqual(queryInput, {
+    category: "platform", q: "preferences", limit: 5, offset: 0,
+    site_key: "external", release_channel: "preview",
+  });
   const value = payload.value as { items: unknown[]; pagination: { count: number; total: number } };
   assert.equal(value.items.length, 5);
   assert.deepEqual(value.pagination, { total: 8, count: 5, limit: 5, offset: 0 });
+
+  await invoke({ ...base, context: { ...base.context, releaseChannel: "prod" } }, env, fetcher);
+  assert.deepEqual(queryInput, { category: "platform", q: "preferences", limit: 5, offset: 0 });
+
+  await invoke({
+    ...base,
+    functionConfig: { outbound: { service: "cms_updates", authentication: "user-or-service", query: { q: "preferences" } } },
+    context: { ...base.context, authorization: "Bearer visitor-token" },
+  }, env, fetcher);
+  assert.deepEqual(queryInput, { q: "preferences", limit: 5, offset: 0 });
 });
 
 test("migrated changelog executes without credentials and preserves filtering", async () => {

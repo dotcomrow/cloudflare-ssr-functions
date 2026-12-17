@@ -394,11 +394,17 @@ const cmsUpdatesHandler: RuntimeHandler = async ({ request, env, dependencies })
     const authorization = auth === "user-or-service"
       ? asBearerAuthorization(request.context.authorization)
       : undefined;
+    const usePreviewCache = auth === "service"
+      && request.context.siteKey === "external"
+      && request.context.releaseChannel === "preview";
+    const sourceQuery = usePreviewCache
+      ? { ...query, site_key: "external", release_channel: "preview" }
+      : query;
     const data = await executeGraphQL(
       env,
       dependencies.fetch ?? fetch,
       CMS_UPDATES_MUTATION,
-      { input: { query } },
+      { input: { query: sourceQuery } },
       { authorization },
     );
     const result = extractActionResult(data, CMS_UPDATES_ACTION);
