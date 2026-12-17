@@ -397,8 +397,14 @@ const cmsUpdatesHandler: RuntimeHandler = async ({ request, env, dependencies })
     const usePreviewCache = auth === "service"
       && request.context.siteKey === "external"
       && request.context.releaseChannel === "preview";
+    const cachePath = request.context.page.path;
     const sourceQuery = usePreviewCache
-      ? { ...query, site_key: "external", release_channel: "preview" }
+      ? {
+        ...query,
+        site_key: "external",
+        release_channel: "preview",
+        ...(typeof cachePath === "string" ? { cache_path: cachePath } : {}),
+      }
       : query;
     const data = await executeGraphQL(
       env,
