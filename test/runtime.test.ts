@@ -540,6 +540,60 @@ test("public status recalculates the badge and counts for displayed components",
   })));
 });
 
+test("Signal health uses the request's release and exposes only individual check results", async () => {
+  resetGraphQLTokenCacheForTests();
+  const inputs: unknown[] = [];
+  const checkedAt = "2026-12-28T13:00:00.000Z";
+  const staleCheck = "2026-12-28T12:50:00.000Z";
+  const env: RuntimeEnv = {
+    AUTH_TOKEN_URL: "https://auth.example.test/token",
+    AUTH_AUDIENCE: "graphql-api",
+    AUTH_CLIENT_ID: "client",
+    AUTH_CLIENT_SECRET: "secret",
+    GRAPHQL: {
+      async fetch(_input, init) {
+        const input = JSON.parse(String(init?.body)).variables.input;
+        inputs.push(input);
+        return Response.json({ data: {
+          gravitee_runtime_status_api_hasurafetchruntimestatus: {
+            ok: true,
+            signal_checks: [
+              { key: "website", status: input.release_channel === "prod" ? "operational" : "outage", checked_at: checkedAt },
+              { key: "research-api", status: "operational", checked_at: checkedAt, raw_error: "private detail" },
+              { key: "async-model-service", status: "operational", checked_at: staleCheck },
+              { key: "ollama", status: "broken", checked_at: checkedAt },
+              { key: "openwebui", status: "operational", checked_at: "bad timestamp" },
+            ],
+            components: [{ key: "www", name: "WWW", status: "operational" }],
+          },
+        } });
+      },
+    },
+  };
+  const fetcher: typeof fetch = async () => Response.json({ access_token: "service-token", expires_in: 300 });
+  for (const releaseChannel of ["preview", "prod"] as const) {
+    const base = requestBody({
+      tokenKey: "system.signal_health",
+      functionKind: "runtime",
+      handlerKey: "outbound.public_status",
+      outputType: "json",
+      functionConfig: { outbound: { service: "public_status", authentication: "service", query: { view: "signal_checks" } } },
+    });
+    const { payload } = await invoke({
+      ...base,
+      context: { ...base.context, releaseChannel, now: "2026-12-28T13:01:00.000Z" },
+    }, env, fetcher);
+    assert.deepEqual(payload.value, { ok: true, checks: [
+      { key: "website", status: releaseChannel === "prod" ? "operational" : "outage", checked_at: checkedAt },
+      { key: "research-api", status: "operational", checked_at: checkedAt },
+      { key: "async-model-service", status: "unknown", checked_at: staleCheck },
+    ] });
+  }
+  assert.deepEqual(inputs, ["preview", "prod"].map((release_channel) => ({
+    action: "public_summary", site_key: "external", release_channel, include_signal_checks: true,
+  })));
+});
+
 test("public status renders an honest unknown state when the action fails", async () => {
   resetGraphQLTokenCacheForTests();
   const env: RuntimeEnv = {
