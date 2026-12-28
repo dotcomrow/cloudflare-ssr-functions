@@ -31,6 +31,14 @@ The changelog handler paginates by distinct UTC release day rather than by
 individual entry. Its `limit` defaults to 10 days, and every matching release
 from a selected day stays together on the same page.
 
+The public status handler can limit a display to selected component keys using
+`outbound.query.include_components` or `outbound.query.exclude_components`.
+Both are optional arrays of literal keys. The summary badge and counts use the
+displayed components when a filter is configured. For example, Signal can use
+`{"include_components":["signal"]}`, and WWW can use
+`{"exclude_components":["signal"]}`. The GraphQL request uses the shell's
+existing site and release channel in both cases.
+
 ## Commands
 
 ```bash
