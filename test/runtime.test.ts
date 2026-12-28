@@ -473,6 +473,73 @@ test("public status resolves through the runtime status action and exposes only 
   });
 });
 
+test("public status recalculates the badge and counts for displayed components", async () => {
+  resetGraphQLTokenCacheForTests();
+  const inputs: unknown[] = [];
+  const env: RuntimeEnv = {
+    AUTH_TOKEN_URL: "https://auth.example.test/token",
+    AUTH_AUDIENCE: "graphql-api",
+    AUTH_CLIENT_ID: "client",
+    AUTH_CLIENT_SECRET: "secret",
+    GRAPHQL: {
+      async fetch(_input, init) {
+        inputs.push(JSON.parse(String(init?.body)).variables.input);
+        return Response.json({ data: {
+          gravitee_runtime_status_api_hasurafetchruntimestatus: {
+            ok: true,
+            generated_at: "2026-12-05T16:00:00.000Z",
+            overall_status: "outage",
+            components: [
+              { key: "signal", name: "Signal", status: "outage" },
+              { key: "website", name: "Website", status: "operational" },
+              { key: "delivery", name: "Delivery", status: "degraded" },
+            ],
+          },
+        } });
+      },
+    },
+  };
+  const fetcher: typeof fetch = async () => Response.json({ access_token: "service-token", expires_in: 300 });
+  const baseRequest = requestBody({
+    functionKind: "runtime",
+    handlerKey: "outbound.public_status",
+    outputType: "json",
+  });
+  const display = async (query: Record<string, unknown>, releaseChannel = "preview") => {
+    const { payload } = await invoke({
+      ...baseRequest,
+      context: { ...baseRequest.context, releaseChannel },
+      functionConfig: { outbound: { service: "public_status", authentication: "service", query } },
+    }, env, fetcher);
+    return payload.value as {
+      ok: boolean;
+      overall_status: string;
+      counts: Record<string, number>;
+      components: Array<{ key: string }>;
+    };
+  };
+
+  const www = await display({ exclude_components: ["signal"] });
+  assert.deepEqual(www.components.map(({ key }) => key), ["website", "delivery"]);
+  assert.equal(www.overall_status, "degraded");
+  assert.deepEqual(www.counts, { components: 2, operational: 1, degraded: 1, outage: 0, maintenance: 0, unknown: 0 });
+
+  const signal = await display({ include_components: ["signal"] }, "prod");
+  assert.deepEqual(signal.components.map(({ key }) => key), ["signal"]);
+  assert.equal(signal.overall_status, "outage");
+  assert.equal(signal.counts.outage, 1);
+
+  const noMatch = await display({ include_components: ["missing"] });
+  assert.deepEqual(noMatch.components, []);
+  assert.equal(noMatch.overall_status, "unknown");
+
+  const invalid = await display({ include_components: ["{{@root.request.query.component}}"] });
+  assert.equal(invalid.ok, false);
+  assert.deepEqual(inputs, ["preview", "prod", "preview"].map((release_channel) => ({
+    action: "public_summary", site_key: "external", release_channel,
+  })));
+});
+
 test("public status renders an honest unknown state when the action fails", async () => {
   resetGraphQLTokenCacheForTests();
   const env: RuntimeEnv = {

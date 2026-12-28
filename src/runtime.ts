@@ -273,9 +273,22 @@ function emptyPublicStatusResult(now: string): JsonRecord {
   };
 }
 
-const PUBLIC_STATUSES = new Set(["operational", "degraded", "outage", "maintenance", "unknown"]);
+const PUBLIC_STATUSES = new Set(["outage", "degraded", "maintenance", "unknown", "operational"]);
 
-function sanitizePublicStatusResult(value: unknown): JsonRecord {
+function publicStatusComponentKeys(value: unknown): string[] | undefined {
+  if (value === undefined) return undefined;
+  if (!Array.isArray(value) || value.length === 0 || value.length > 200 ||
+      !value.every((key) => typeof key === "string" && /^[a-z0-9][a-z0-9_-]{0,127}$/.test(key))) {
+    throw new HandlerInputError("invalid_status_component_keys");
+  }
+  return value;
+}
+
+function sanitizePublicStatusResult(
+  value: unknown,
+  includeComponents?: string[],
+  excludeComponents?: string[],
+): JsonRecord {
   if (!isRecord(value) || value.ok !== true || !Array.isArray(value.components)) {
     throw new HandlerInputError("invalid_action_result");
   }
@@ -309,12 +322,16 @@ function sanitizePublicStatusResult(value: unknown): JsonRecord {
         ? { last_checked_at: lastCheckedAt }
         : {}),
     };
-  });
+  }).filter(({ key }) =>
+    (!includeComponents || includeComponents.includes(key)) && !excludeComponents?.includes(key),
+  );
   const count = (status: string) => components.filter((component) => component.status === status).length;
   return {
     ok: true,
     generated_at: generatedAt,
-    overall_status: overallStatus,
+    overall_status: includeComponents || excludeComponents
+      ? [...PUBLIC_STATUSES].find((status) => components.some((component) => component.status === status)) ?? "unknown"
+      : overallStatus,
     counts: {
       components: components.length,
       operational: count("operational"),
@@ -586,9 +603,12 @@ const publicStatusHandler: RuntimeHandler = async ({ request, env, dependencies 
     if (authenticationMode(outbound) !== "service") {
       throw new HandlerInputError("forbidden_authentication_mode");
     }
-    if (Object.keys(outbound.query as JsonRecord).length !== 0) {
+    const query = outbound.query as JsonRecord;
+    if (Object.keys(query).some((key) => key !== "include_components" && key !== "exclude_components")) {
       throw new HandlerInputError("unsupported_query_field");
     }
+    const includeComponents = publicStatusComponentKeys(query.include_components);
+    const excludeComponents = publicStatusComponentKeys(query.exclude_components);
     const data = await executeGraphQL(
       env,
       dependencies.fetch ?? fetch,
@@ -599,7 +619,11 @@ const publicStatusHandler: RuntimeHandler = async ({ request, env, dependencies 
         release_channel: request.context.releaseChannel,
       } },
     );
-    return sanitizePublicStatusResult(extractActionResult(data, PUBLIC_STATUS_ACTION));
+    return sanitizePublicStatusResult(
+      extractActionResult(data, PUBLIC_STATUS_ACTION),
+      includeComponents,
+      excludeComponents,
+    );
   } catch (error) {
     console.error("ssr_function_handler_failed", {
       handler: "outbound.public_status",
