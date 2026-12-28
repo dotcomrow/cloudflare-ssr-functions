@@ -274,6 +274,28 @@ function emptyPublicStatusResult(now: string): JsonRecord {
 }
 
 const PUBLIC_STATUSES = new Set(["outage", "degraded", "maintenance", "unknown", "operational"]);
+const SIGNAL_CHECK_MAX_AGE_MS = 5 * 60 * 1000;
+
+function sanitizeSignalChecks(value: unknown, now: string): JsonRecord {
+  if (!isRecord(value) || value.ok !== true || !Array.isArray(value.signal_checks)) {
+    throw new HandlerInputError("invalid_action_result");
+  }
+  const oldestCurrentCheck = Date.parse(now) - SIGNAL_CHECK_MAX_AGE_MS;
+  const checks = value.signal_checks.slice(0, 20).flatMap((entry) => {
+    if (!isRecord(entry)) return [];
+    const key = asNonEmptyString(entry.key);
+    const status = asNonEmptyString(entry.status);
+    const checkedAt = Date.parse(asNonEmptyString(entry.checked_at) ?? "");
+    if (!key || !/^[a-z][a-z-]{0,39}$/.test(key) || !status || !PUBLIC_STATUSES.has(status)
+      || !Number.isFinite(checkedAt)) return [];
+    return [{
+      key,
+      status: checkedAt < oldestCurrentCheck ? "unknown" : status,
+      checked_at: new Date(checkedAt).toISOString(),
+    }];
+  });
+  return { ok: true, checks };
+}
 
 function publicStatusComponentKeys(value: unknown): string[] | undefined {
   if (value === undefined) return undefined;
@@ -594,7 +616,7 @@ const notificationEnrollmentHandler: RuntimeHandler = async ({ request, env, dep
 };
 
 const publicStatusHandler: RuntimeHandler = async ({ request, env, dependencies }) => {
-  const fallback = emptyPublicStatusResult(request.context.now);
+  let signalChecksOnly = false;
   try {
     const outbound = outboundConfig(request);
     if (outbound.service !== "public_status") {
@@ -604,11 +626,18 @@ const publicStatusHandler: RuntimeHandler = async ({ request, env, dependencies 
       throw new HandlerInputError("forbidden_authentication_mode");
     }
     const query = outbound.query as JsonRecord;
-    if (Object.keys(query).some((key) => key !== "include_components" && key !== "exclude_components")) {
+    if (Object.keys(query).some((key) => !["include_components", "exclude_components", "view"].includes(key))) {
       throw new HandlerInputError("unsupported_query_field");
+    }
+    signalChecksOnly = query.view === "signal_checks";
+    if (query.view !== undefined && !signalChecksOnly) {
+      throw new HandlerInputError("unsupported_status_view");
     }
     const includeComponents = publicStatusComponentKeys(query.include_components);
     const excludeComponents = publicStatusComponentKeys(query.exclude_components);
+    if (signalChecksOnly && (includeComponents || excludeComponents)) {
+      throw new HandlerInputError("unsupported_status_filter");
+    }
     const data = await executeGraphQL(
       env,
       dependencies.fetch ?? fetch,
@@ -617,20 +646,22 @@ const publicStatusHandler: RuntimeHandler = async ({ request, env, dependencies 
         action: "public_summary",
         site_key: request.context.siteKey,
         release_channel: request.context.releaseChannel,
+        ...(signalChecksOnly ? { include_signal_checks: true } : {}),
       } },
     );
-    return sanitizePublicStatusResult(
-      extractActionResult(data, PUBLIC_STATUS_ACTION),
-      includeComponents,
-      excludeComponents,
-    );
+    const result = extractActionResult(data, PUBLIC_STATUS_ACTION);
+    return signalChecksOnly
+      ? sanitizeSignalChecks(result, request.context.now)
+      : sanitizePublicStatusResult(result, includeComponents, excludeComponents);
   } catch (error) {
     console.error("ssr_function_handler_failed", {
       handler: "outbound.public_status",
       tokenKey: request.tokenKey,
       code: error instanceof HandlerInputError ? error.code : "service_request_failed",
     });
-    return fallback;
+    return signalChecksOnly
+      ? { ok: false, checks: [] }
+      : emptyPublicStatusResult(request.context.now);
   }
 };
 
